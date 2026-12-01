@@ -23,6 +23,7 @@ use near_client_primitives::types::{
     Error, GetBlock, GetBlockError, GetBlockProof, GetBlockProofError, GetBlockProofResponse,
     GetBlockWithMerkleTree, GetChunkError, GetChunkExtraExists, GetExecutionOutcome,
     GetExecutionOutcomeError, GetExecutionOutcomesForBlock, GetGasPrice, GetGasPriceError,
+    GetLightClientBlockStateProof, GetLightClientBlockStateProofResponse,
     GetLightClientChunkExecutionProof, GetLightClientExecutionOutcomeProof,
     GetLightClientExecutionOutcomeProofResponse, GetLightClientProofError,
     GetLightClientStateProof, GetLightClientStateProofResponse, GetMaintenanceWindows,
@@ -55,7 +56,7 @@ use near_primitives::state::PartialState;
 use near_primitives::stateless_validation::ChunkProductionKey;
 use near_primitives::types::{
     AccountId, BlockHeight, BlockId, BlockReference, ChunkExecutionRoots, EpochId, EpochReference,
-    Finality, MaybeBlockId, ShardId, SpiceChunkId, StoreValue, SyncCheckpoint,
+    Finality, MaybeBlockId, ShardId, SpiceChunkId, StateRoot, StoreValue, SyncCheckpoint,
     TransactionOrReceiptId, ValidatorInfoIdentifier, sorted_chunk_execution_roots,
 };
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
@@ -1883,6 +1884,114 @@ impl
         let PartialState::TrieValues(nodes) = partial_storage.nodes;
         let state_proof = StateProofView { value: value.map(StoreValue::from), nodes };
         Ok(GetLightClientStateProofResponse { chunk_execution_proof, state_proof })
+    }
+}
+
+/// Proves the value of `target` in the state a block commits to, as a chain of checks a
+/// light client holding `light_client_head` runs with sha256 alone:
+/// `block_header_lite` hashes to a leaf of the head's `block_merkle_root` (`block_proof`);
+/// `state_root` is a leaf of the block's `inner_lite.prev_state_root` (`state_root_proof`);
+/// `state_proof` is the trie path from `state_root` to the key.
+///
+/// The shard is the one that holds the account in the block's epoch, so an absent value
+/// is an answer from the account's own shard.
+impl
+    Handler<
+        GetLightClientBlockStateProof,
+        Result<GetLightClientBlockStateProofResponse, GetLightClientProofError>,
+    > for ViewClientActor
+{
+    fn handle(
+        &mut self,
+        msg: GetLightClientBlockStateProof,
+    ) -> Result<GetLightClientBlockStateProofResponse, GetLightClientProofError> {
+        tracing::debug!(target: "client", ?msg);
+        let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
+            .with_label_values(&["GetLightClientBlockStateProof"])
+            .start_timer();
+        let block = self.chain.get_block(&msg.block_hash)?;
+        if block.is_spice_block() {
+            return Err(GetLightClientProofError::SpiceBlock { block_hash: msg.block_hash });
+        }
+        let block_header = BlockHeader::clone(block.header());
+        let head_header = self.chain.get_block_header(&msg.light_client_head)?;
+        self.chain.check_blocks_final_and_canonical(&[
+            block_header.clone(),
+            BlockHeader::clone(&head_header),
+        ])?;
+        let block_proof = self.chain.compute_past_block_proof_in_merkle_tree_of_later_block(
+            &msg.block_hash,
+            &msg.light_client_head,
+        )?;
+
+        let epoch_id = block_header.epoch_id();
+        let shard_id =
+            account_id_to_shard_id(self.epoch_manager.as_ref(), msg.target.account_id(), epoch_id)
+                .into_chain_error()?;
+        if !self
+            .shard_tracker
+            .cares_about_shard_checked(block_header.prev_hash(), shard_id)
+            .into_chain_error()?
+        {
+            return Err(GetLightClientProofError::ShardNotTracked { shard_id });
+        }
+        let shard_layout = self.epoch_manager.get_shard_layout(epoch_id).into_chain_error()?;
+        let shard_index = shard_layout.get_shard_index(shard_id).map_err(|error| {
+            GetLightClientProofError::InternalError { error_message: error.to_string() }
+        })?;
+
+        let chunks = block.chunks();
+        let state_roots: Vec<StateRoot> =
+            chunks.iter_raw().map(|chunk| chunk.prev_state_root()).collect();
+        let (prev_state_root, state_root_paths) = merklize(&state_roots);
+        if &prev_state_root != block_header.prev_state_root() {
+            return Err(GetLightClientProofError::InternalError {
+                error_message: "recomputed prev_state_root disagrees with the block header"
+                    .to_string(),
+            });
+        }
+        let (Some(&state_root), Some(state_root_proof)) =
+            (state_roots.get(shard_index), state_root_paths.get(shard_index))
+        else {
+            return Err(GetLightClientProofError::InternalError {
+                error_message: format!(
+                    "block has {} chunks, shard {shard_id} has index {shard_index}",
+                    state_roots.len()
+                ),
+            });
+        };
+        let state_root_proof = state_root_proof.clone();
+
+        let shard_uid =
+            shard_id_to_uid(self.epoch_manager.as_ref(), shard_id, epoch_id).into_chain_error()?;
+        let trie = self
+            .runtime
+            .get_tries()
+            .get_view_trie_for_shard(shard_uid, state_root)
+            .recording_reads_new_recorder();
+        let trie_key = msg.target.to_trie_key().to_vec();
+        let value = trie.get(&trie_key, AccessOptions::DEFAULT).map_err(|error| match error {
+            StorageError::MissingTrieValue(_) => GetLightClientProofError::BlockStateNotAvailable {
+                block_hash: msg.block_hash,
+                shard_id,
+            },
+            error => GetLightClientProofError::InternalError { error_message: error.to_string() },
+        })?;
+        let Some(partial_storage) = trie.recorded_storage() else {
+            return Err(GetLightClientProofError::InternalError {
+                error_message: "trie did not record a state proof".to_string(),
+            });
+        };
+        let PartialState::TrieValues(nodes) = partial_storage.nodes;
+        let state_proof = StateProofView { value: value.map(StoreValue::from), nodes };
+        Ok(GetLightClientBlockStateProofResponse {
+            block_header_lite: LightClientBlockLiteView::from(block_header),
+            block_proof,
+            shard_id,
+            state_root,
+            state_root_proof,
+            state_proof,
+        })
     }
 }
 

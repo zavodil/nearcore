@@ -16,9 +16,10 @@ use near_chain_configs::{ClientConfig, GenesisConfig, ProtocolConfigView};
 use near_client::{
     DebugStatus, GetBlock, GetBlockProof, GetBlockProofResponse, GetChunk, GetChunkExtraExists,
     GetClientConfig, GetExecutionOutcome, GetExecutionOutcomeResponse,
-    GetExecutionOutcomesForBlock, GetGasPrice, GetMaintenanceWindows, GetNetworkInfo,
-    GetNextLightClientBlock, GetProcessedReceiptIds, GetProtocolConfig, GetReceipt, GetReceiptToTx,
-    GetReceiptToTxResponse, GetStateChanges, GetStateChangesInBlock,
+    GetExecutionOutcomesForBlock, GetGasPrice, GetLightClientBlockStateProof,
+    GetLightClientBlockStateProofResponse, GetLightClientProofError, GetMaintenanceWindows,
+    GetNetworkInfo, GetNextLightClientBlock, GetProcessedReceiptIds, GetProtocolConfig, GetReceipt,
+    GetReceiptToTx, GetReceiptToTxResponse, GetStateChanges, GetStateChangesInBlock,
     GetStateChangesWithCauseInBlockForTrackedShards, GetValidatorInfo, GetValidatorOrdered,
     ProcessTxRequest, ProcessTxResponse, Query as ClientQuery, QueryError, Status, StatusResponse,
     TxStatus, TxStatusError, TxStatusOutcome,
@@ -26,8 +27,8 @@ use near_client::{
 #[cfg(feature = "protocol_feature_spice")]
 use near_client::{
     GetLightClientChunkExecutionProof, GetLightClientExecutionOutcomeProof,
-    GetLightClientExecutionOutcomeProofResponse, GetLightClientProofError,
-    GetLightClientStateProof, GetLightClientStateProofResponse,
+    GetLightClientExecutionOutcomeProofResponse, GetLightClientStateProof,
+    GetLightClientStateProofResponse,
 };
 use near_client_primitives::debug::{
     DebugBlockStatusQuery, DebugBlocksStartingMode, DebugStatusResponse,
@@ -481,6 +482,10 @@ pub struct ViewClientSenderForRpc(
     AsyncSender<GetBlock, Result<BlockView, GetBlockError>>,
     AsyncSender<GetBlockProof, Result<GetBlockProofResponse, GetBlockProofError>>,
     AsyncSender<GetChunk, Result<ChunkView, GetChunkError>>,
+    AsyncSender<
+        GetLightClientBlockStateProof,
+        Result<GetLightClientBlockStateProofResponse, GetLightClientProofError>,
+    >,
     #[cfg(feature = "protocol_feature_spice")]
     AsyncSender<
         GetLightClientChunkExecutionProof,
@@ -823,6 +828,10 @@ impl JsonRpcHandler {
             }
             "EXPERIMENTAL_light_client_block_proof" => {
                 process_method_call(request, |params| self.light_client_block_proof(params)).await
+            }
+            "EXPERIMENTAL_light_client_block_state_proof" => {
+                process_method_call(request, |params| self.light_client_block_state_proof(params))
+                    .await
             }
             // Spice-only: these read spice DB columns, which panic without the feature.
             #[cfg(feature = "protocol_feature_spice")]
@@ -2564,6 +2573,35 @@ impl JsonRpcHandler {
         Ok(near_jsonrpc_primitives::types::light_client::RpcLightClientBlockProofResponse {
             block_header_lite: block_proof.block_header_lite,
             block_proof: block_proof.proof,
+        })
+    }
+
+    async fn light_client_block_state_proof(
+        &self,
+        request: near_jsonrpc_primitives::types::light_client::RpcLightClientBlockStateProofRequest,
+    ) -> Result<
+        near_jsonrpc_primitives::types::light_client::RpcLightClientBlockStateProofResponse,
+        near_jsonrpc_primitives::types::light_client::RpcLightClientProofError,
+    > {
+        let near_jsonrpc_primitives::types::light_client::RpcLightClientBlockStateProofRequest {
+            block_hash,
+            target,
+            light_client_head,
+        } = request;
+        let response: GetLightClientBlockStateProofResponse = self
+            .view_client_send(GetLightClientBlockStateProof {
+                block_hash,
+                target,
+                light_client_head,
+            })
+            .await?;
+        Ok(near_jsonrpc_primitives::types::light_client::RpcLightClientBlockStateProofResponse {
+            block_header_lite: response.block_header_lite,
+            block_proof: response.block_proof,
+            shard_id: response.shard_id,
+            state_root: response.state_root,
+            state_root_proof: response.state_root_proof,
+            state_proof: response.state_proof,
         })
     }
 

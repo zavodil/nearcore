@@ -21,7 +21,8 @@ pub use near_client_primitives::debug::DebugStatus;
 pub use near_client_primitives::types::{
     Error, GetBlock, GetBlockProof, GetBlockProofResponse, GetBlockWithMerkleTree, GetChunk,
     GetChunkExtraExists, GetClientConfig, GetExecutionOutcome, GetExecutionOutcomeResponse,
-    GetExecutionOutcomesForBlock, GetGasPrice, GetLightClientChunkExecutionProof,
+    GetExecutionOutcomesForBlock, GetGasPrice, GetLightClientBlockStateProof,
+    GetLightClientBlockStateProofResponse, GetLightClientChunkExecutionProof,
     GetLightClientExecutionOutcomeProof, GetLightClientExecutionOutcomeProofResponse,
     GetLightClientProofError, GetLightClientStateProof, GetLightClientStateProofResponse,
     GetMaintenanceWindows, GetNetworkInfo, GetNextLightClientBlock, GetProcessedReceiptIds,

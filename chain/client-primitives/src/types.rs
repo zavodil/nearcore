@@ -5,7 +5,7 @@ use near_primitives::network::PeerId;
 use near_primitives::sharding::ChunkHash;
 use near_primitives::types::{
     AccountId, BlockHeight, BlockHeightDelta, BlockReference, EpochId, EpochReference,
-    MaybeBlockId, ShardId, SpiceChunkId, TransactionOrReceiptId,
+    MaybeBlockId, ShardId, SpiceChunkId, StateRoot, TransactionOrReceiptId,
 };
 use near_primitives::views::{
     ChunkExecutionProofView, EpochSyncStatusView, ExecutionOutcomeWithIdView,
@@ -948,6 +948,25 @@ pub struct GetLightClientStateProofResponse {
     pub state_proof: StateProofView,
 }
 
+/// A state proof for a block that commits to its shards' state in the header:
+/// `inner_lite.prev_state_root` is the merkle root over the chunks' `prev_state_root`.
+#[derive(Debug)]
+pub struct GetLightClientBlockStateProof {
+    pub block_hash: CryptoHash,
+    pub target: StateProofTarget,
+    pub light_client_head: CryptoHash,
+}
+
+#[derive(Debug)]
+pub struct GetLightClientBlockStateProofResponse {
+    pub block_header_lite: LightClientBlockLiteView,
+    pub block_proof: MerklePath,
+    pub shard_id: ShardId,
+    pub state_root: StateRoot,
+    pub state_root_proof: MerklePath,
+    pub state_proof: StateProofView,
+}
+
 #[derive(thiserror::Error, Debug)]
 pub enum GetLightClientProofError {
     #[error("Chunk {chunk_id:?} is not yet certified")]
@@ -983,6 +1002,13 @@ pub enum GetLightClientProofError {
     },
     #[error("State for chunk {chunk_id:?} is not available on this node")]
     StateNotAvailable { chunk_id: SpiceChunkId },
+    #[error("State of shard {shard_id} at block {block_hash} is not available on this node")]
+    BlockStateNotAvailable { block_hash: CryptoHash, shard_id: ShardId },
+    #[error(
+        "Block {block_hash} commits to state through certified chunk execution results; \
+         use EXPERIMENTAL_light_client_state_proof"
+    )]
+    SpiceBlock { block_hash: CryptoHash },
     #[error("Internal error: {error_message}")]
     InternalError { error_message: String },
 }

@@ -88,6 +88,36 @@ pub struct RpcLightClientStateProofResponse {
     pub state_proof: near_primitives::views::StateProofView,
 }
 
+/// The value of `target` in the state that block `block_hash` commits to in its header,
+/// proven against a final `light_client_head`.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RpcLightClientBlockStateProofRequest {
+    pub block_hash: near_primitives::hash::CryptoHash,
+    pub target: near_primitives::views::StateProofTarget,
+    pub light_client_head: near_primitives::hash::CryptoHash,
+}
+
+/// Each link is checked with sha256 alone, from the head down to the value:
+/// * `block_header_lite.hash()` is the leaf of `block_proof` under the head's
+///   `inner_lite.block_merkle_root`; the path is empty when the block is the head itself.
+/// * `hash_borsh(state_root)` is the leaf of `state_root_proof` under
+///   `block_header_lite.inner_lite.prev_state_root`.
+/// * `state_proof.nodes` are the trie nodes from `state_root` to the key of `target`;
+///   `state_proof.value` is its value, or absent when the shard holds no such key.
+///
+/// `shard_id` is the shard that holds the account in the block's epoch.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RpcLightClientBlockStateProofResponse {
+    pub block_header_lite: near_primitives::views::LightClientBlockLiteView,
+    pub block_proof: near_primitives::merkle::MerklePath,
+    pub shard_id: near_primitives::types::ShardId,
+    pub state_root: near_primitives::types::StateRoot,
+    pub state_root_proof: near_primitives::merkle::MerklePath,
+    pub state_proof: near_primitives::views::StateProofView,
+}
+
 #[derive(thiserror::Error, Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(tag = "name", content = "info", rename_all = "SCREAMING_SNAKE_CASE")]
@@ -129,6 +159,16 @@ pub enum RpcLightClientProofError {
     },
     #[error("State for chunk {chunk_id:?} is not available on this node")]
     StateNotAvailable { chunk_id: near_primitives::types::SpiceChunkId },
+    #[error("State of shard {shard_id} at block {block_hash} is not available on this node")]
+    BlockStateNotAvailable {
+        block_hash: near_primitives::hash::CryptoHash,
+        shard_id: near_primitives::types::ShardId,
+    },
+    #[error(
+        "Block {block_hash} commits to state through certified chunk execution results; \
+         use EXPERIMENTAL_light_client_state_proof"
+    )]
+    SpiceBlock { block_hash: near_primitives::hash::CryptoHash },
     #[error("Chunk {chunk_id:?} is not yet certified")]
     ChunkNotCertified { chunk_id: near_primitives::types::SpiceChunkId },
     #[error(

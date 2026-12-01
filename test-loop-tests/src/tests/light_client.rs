@@ -2,11 +2,17 @@ use crate::setup::builder::TestLoopBuilder;
 use crate::setup::env::TestLoopEnv;
 use crate::utils::account::create_account_id;
 use crate::utils::setups::derive_new_epoch_config_from_boundary;
+use borsh::BorshDeserialize as _;
 use near_async::messaging::Handler;
 use near_async::time::Duration;
 use near_chain_configs::test_genesis::TestEpochConfigBuilder;
-use near_client::{GetBlockProof, GetExecutionOutcome, GetNextLightClientBlock};
+use near_client::{
+    GetBlockProof, GetExecutionOutcome, GetLightClientBlockStateProof,
+    GetLightClientBlockStateProofResponse, GetNextLightClientBlock,
+};
+use near_crypto::{KeyType, SecretKey};
 use near_o11y::testonly::init_test_logger;
+use near_primitives::account::{AccessKey, AccessKeyPermission, FunctionCallPermission};
 use near_primitives::block_header::{
     Approval, ApprovalInner, compute_bp_hash_from_validator_stakes,
 };
@@ -17,11 +23,17 @@ use near_primitives::merkle::{
     combine_hash, compute_root_from_path_and_item, verify_hash, verify_path,
 };
 use near_primitives::shard_layout::ShardLayout;
-use near_primitives::transaction::SignedTransaction;
+use near_primitives::state::PartialState;
+use near_primitives::test_utils::create_user_test_signer;
+use near_primitives::transaction::{Action, AddKeyAction, SignedTransaction};
 use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::types::{AccountId, Balance, TransactionOrReceiptId};
 use near_primitives::version::PROTOCOL_VERSION;
-use near_primitives::views::{LightClientBlockLiteView, LightClientBlockView};
+use near_primitives::views::{
+    LightClientBlockLiteView, LightClientBlockView, StateProofTarget, StateProofView,
+};
+use near_store::trie::AccessOptions;
+use near_store::{PartialStorage, Trie};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -473,5 +485,141 @@ fn test_light_client_execution_outcome_proof_across_resharding() {
         covered_layout_change,
         "no outcome was confirmed by a block in a different shard layout, so the test did not \
          cover the resharding boundary",
+    );
+}
+
+/// Checks a block state proof the way a light client holding `head_block_merkle_root` would,
+/// with sha256 alone, and returns the proven value: `None` when the account's shard holds no
+/// such key.
+fn verify_block_state_proof(
+    head_block_merkle_root: CryptoHash,
+    target: &StateProofTarget,
+    proof: &GetLightClientBlockStateProofResponse,
+) -> Result<Option<Vec<u8>>, &'static str> {
+    if !verify_hash(head_block_merkle_root, &proof.block_proof, proof.block_header_lite.hash()) {
+        return Err("block is not in the head's block merkle tree");
+    }
+    if !verify_path(
+        proof.block_header_lite.inner_lite.prev_state_root,
+        &proof.state_root_proof,
+        proof.state_root,
+    ) {
+        return Err("state root is not committed by the block header");
+    }
+    let partial_storage =
+        PartialStorage { nodes: PartialState::TrieValues(proof.state_proof.nodes.clone()) };
+    let trie = Trie::from_recorded_storage(partial_storage, proof.state_root, false);
+    let value = trie
+        .get(&target.to_trie_key().to_vec(), AccessOptions::DEFAULT)
+        .map_err(|_| "trie nodes do not lead from the state root to the key")?;
+    if value.as_deref() != proof.state_proof.value.as_ref().map(|value| value.as_slice()) {
+        return Err("claimed value differs from the value under the state root");
+    }
+    Ok(value)
+}
+
+/// An access key added on chain is absent in the state of a block before it and present, with
+/// its exact permission, in the state of a block after it; both answers verify against a final
+/// light client head, and a forged value or a foreign state root does not.
+#[test]
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+fn test_light_client_block_state_proof() {
+    init_test_logger();
+
+    let user = create_account_id("user");
+    let mut env = TestLoopBuilder::new()
+        .validators(2, 0)
+        .enable_rpc()
+        .num_shards(4)
+        .epoch_length(1000)
+        .add_user_account(&user, Balance::from_near(10))
+        .build();
+
+    let added_key =
+        SecretKey::from_seed(KeyType::ED25519, "light-client-block-state-proof").public_key();
+    let permission = AccessKeyPermission::FunctionCall(FunctionCallPermission {
+        allowance: None,
+        receiver_id: "fork.near".to_string(),
+        method_names: vec!["act".to_string()],
+    });
+    let added_key_target =
+        StateProofTarget::AccessKey { account_id: user.clone(), public_key: added_key.clone() };
+
+    let block_before = env.rpc_node().head().last_block_hash;
+    let add_key_tx = env.rpc_node().tx_from_actions(
+        &user,
+        &user,
+        vec![Action::AddKey(Box::new(AddKeyAction {
+            public_key: added_key,
+            access_key: AccessKey { nonce: 0, permission: permission.clone() },
+        }))],
+    );
+    env.rpc_runner().run_tx(add_key_tx, Duration::seconds(5));
+    // The receipt's state lands in the next chunk's prev_state_root; a few blocks are margin.
+    env.rpc_runner().run_for_number_of_blocks(3);
+    let block_after = env.rpc_node().head().last_block_hash;
+    let block_after_height = env.rpc_node().head().height;
+    env.rpc_runner().run_until_final_head_height(block_after_height + 1);
+
+    let light_client_head = env.rpc_node().final_head().last_block_hash;
+    let head_block_merkle_root = *env
+        .rpc_node()
+        .client()
+        .chain
+        .get_block_header(&light_client_head)
+        .unwrap()
+        .block_merkle_root();
+    let mut prove = |block_hash: CryptoHash, target: &StateProofTarget| {
+        env.rpc_node_mut()
+            .view_client_actor()
+            .handle(GetLightClientBlockStateProof {
+                block_hash,
+                target: target.clone(),
+                light_client_head,
+            })
+            .unwrap()
+    };
+
+    let after = prove(block_after, &added_key_target);
+    let value = verify_block_state_proof(head_block_merkle_root, &added_key_target, &after)
+        .unwrap()
+        .expect("the added key must be present after the transaction");
+    assert_eq!(AccessKey::try_from_slice(&value).unwrap().permission, permission);
+
+    let before = prove(block_before, &added_key_target);
+    assert_eq!(
+        verify_block_state_proof(head_block_merkle_root, &added_key_target, &before),
+        Ok(None),
+        "the added key must be absent before the transaction",
+    );
+
+    let genesis_key_target = StateProofTarget::AccessKey {
+        account_id: user.clone(),
+        public_key: create_user_test_signer(&user).public_key(),
+    };
+    let genesis_key = prove(block_before, &genesis_key_target);
+    let value = verify_block_state_proof(head_block_merkle_root, &genesis_key_target, &genesis_key)
+        .unwrap()
+        .expect("the account's genesis key must be present");
+    assert_eq!(
+        AccessKey::try_from_slice(&value).unwrap().permission,
+        AccessKeyPermission::FullAccess
+    );
+
+    // An absence proof cannot be turned into a presence claim.
+    let forged = GetLightClientBlockStateProofResponse {
+        state_proof: StateProofView { value: Some(value.into()), ..before.state_proof.clone() },
+        ..before
+    };
+    assert!(verify_block_state_proof(head_block_merkle_root, &added_key_target, &forged).is_err());
+
+    // A state root the block header does not commit to is rejected before the trie is read.
+    let foreign_root = GetLightClientBlockStateProofResponse {
+        state_root: after.state_root,
+        ..prove(block_before, &added_key_target)
+    };
+    assert_eq!(
+        verify_block_state_proof(head_block_merkle_root, &added_key_target, &foreign_root),
+        Err("state root is not committed by the block header"),
     );
 }
